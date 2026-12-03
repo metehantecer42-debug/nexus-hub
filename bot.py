@@ -239,6 +239,15 @@ async def callback_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # USERNAME SEARCH (lightweight HTTP check)
 # ══════════════════════════════════════════════════
 
+def _make_progress_bar(done: int, total: int) -> str:
+    """Generate a visual progress bar 0-100%."""
+    pct = int(done / total * 100) if total > 0 else 0
+    filled = pct // 10
+    empty = 10 - filled
+    bar = "█" * filled + "░" * empty
+    return f"[{bar}] {pct}%  ({done}/{total})"
+
+
 # Sites to check with URL pattern and expected status for existing user
 USERNAME_SITES = {
     "Instagram": "https://www.instagram.com/{}/",
@@ -292,35 +301,56 @@ async def cmd_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await send_typing(update, context)
+    total = len(USERNAME_SITES)
+    progress_bar = _make_progress_bar(0, total)
     msg = await update.message.reply_text(
-        f"🔍 <b>{username}</b> aranıyor...\n⏳ {len(USERNAME_SITES)} site kontrol ediliyor.",
+        f"🔍 <b>{username}</b> aranıyor...\n\n{progress_bar}",
         parse_mode=ParseMode.HTML
     )
 
     found = []
     not_found = []
+    checked = 0
+    last_pct = 0  # track last displayed percentage to avoid spam edits
 
     async with httpx.AsyncClient(
         timeout=10, follow_redirects=True,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     ) as client:
+        sem = asyncio.Semaphore(8)  # limit concurrency
+
         async def check_site(site_name, url_template):
-            url = url_template.format(username)
-            try:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    # Extra check: some sites return 200 with "not found" page
-                    body_lower = resp.text[:2000].lower()
-                    not_found_indicators = ["not found", "doesn't exist", "page not found",
-                                           "user not found", "no user", "404", "sayfa bulunamadı"]
-                    if any(ind in body_lower for ind in not_found_indicators):
-                        not_found.append(site_name)
+            nonlocal checked, last_pct
+            async with sem:
+                url = url_template.format(username)
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        body_lower = resp.text[:2000].lower()
+                        not_found_indicators = ["not found", "doesn't exist", "page not found",
+                                               "user not found", "no user", "404", "sayfa bulunamadı"]
+                        if any(ind in body_lower for ind in not_found_indicators):
+                            not_found.append(site_name)
+                        else:
+                            found.append((site_name, url))
                     else:
-                        found.append((site_name, url))
-                else:
+                        not_found.append(site_name)
+                except Exception:
                     not_found.append(site_name)
-            except Exception:
-                not_found.append(site_name)
+
+                checked += 1
+                pct = int(checked / total * 100)
+                # Update progress every 10%
+                if pct >= last_pct + 10 or pct == 100:
+                    last_pct = pct
+                    bar = _make_progress_bar(checked, total)
+                    try:
+                        await msg.edit_text(
+                            f"🔍 <b>{username}</b> aranıyor...\n\n{bar}",
+                            parse_mode=ParseMode.HTML
+                        )
+                    except Exception:
+                        pass
 
         tasks = [check_site(name, tmpl) for name, tmpl in USERNAME_SITES.items()]
         await asyncio.gather(*tasks)
