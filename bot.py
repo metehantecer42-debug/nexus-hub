@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""
+mc1h OSINT Telegram Bot
+NullGPT-style OSINT bot using open-source tools.
+"""
+
+import os
+import sys
+import json
+import asyncio
+import socket
+import logging
+import subprocess
+import re
+import hashlib
+from datetime import datetime
+from typing import Optional
+
+# --- Telegram ---
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    InputFile
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters, ConversationHandler
+)
+from telegram.constants import ParseMode, ChatAction
+
+# --- OSINT libs ---
+import phonenumbers
+from phonenumbers import geocoder, carrier, timezone as pn_tz
+import whois as python_whois
+import dns.resolver
+import httpx
+
+# ══════════════════════════════════════════════════
+# CONFIG
+# ══════════════════════════════════════════════════
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9269448739:AAFTr76GUcyPobp8LgyfotO5qK4vSWceXdg")
+ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
+HIBP_API_KEY = os.environ.get("HIBP_API_KEY", "")  # haveibeenpwned.com API key (optional)
+IPINFO_TOKEN = os.environ.get("IPINFO_TOKEN", "")  # ipinfo.io token (optional, raises limit)
+
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+logger = logging.getLogger("osint_bot")
+
+# Rate limiting: per-user cooldown in seconds
+USER_COOLDOWN = 5
+_last_use: dict[int, float] = {}
+
+# ══════════════════════════════════════════════════
+# HELPERS
+# ══════════════════════════════════════════════════
+
+def rate_limit(user_id: int) -> bool:
+    """Returns True if user should wait."""
+    import time
+    now = time.time()
+    last = _last_use.get(user_id, 0)
+    if now - last < USER_COOLDOWN:
+        return True
+    _last_use[user_id] = now
+    return False
+
+
+def escape_md(text: str) -> str:
+    """Escape MarkdownV2 special chars."""
+    special = r"_*[]()~`>#+-=|{}.!\\"
+    return re.sub(f"([{re.escape(special)}])", r"\\\1", str(text))
+
+
+async def send_typing(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id,
+        action=ChatAction.TYPING
+    )
+
+
+# ══════════════════════════════════════════════════
+# /start & /help
+# ══════════════════════════════════════════════════
+
+WELCOME_TEXT = """
+🔍 <b>OSINT Bot</b> — mc1h
+
+Açık kaynak istihbarat aracı.
+
+<b>Komutlar:</b>
+/username &lt;kullanıcı_adı&gt; — Kullanıcı adı araması (Sherlock/Maigret)
+/email &lt;email&gt; — E-posta OSINT (Holehe)
+/phone &lt;numara&gt; — Telefon numarası sorgusu
+/ip &lt;adres&gt; — IP adresi bilgileri
+/whois &lt;domain&gt; — WHOIS sorgusu
+/dns &lt;domain&gt; — DNS kayıtları
+/breach &lt;email&gt; — Veri ihlali kontrolü (HIBP)
+/headers &lt;url&gt; — HTTP başlık analizi
+/hash &lt;metin&gt; — Hash üretici (MD5/SHA1/SHA256)
+/help — Bu menü
+
+⚠️ Yalnızca yasal ve etik amaçlarla kullanın.
+"""
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = [
+        [InlineKeyboardButton("👤 Username", callback_data="help_username"),
+         InlineKeyboardButton("📧 Email", callback_data="help_email")],
+        [InlineKeyboardButton("📱 Phone", callback_data="help_phone"),
+         InlineKeyboardButton("🌐 IP", callback_data="help_ip")],
+        [InlineKeyboardButton("🔎 WHOIS", callback_data="help_whois"),
+         InlineKeyboardButton("📡 DNS", callback_data="help_dns")],
+        [InlineKeyboardButton("🛡️ Breach", callback_data="help_breach"),
+         InlineKeyboardButton("🔗 Headers", callback_data="help_headers")],
+    ]
+    await update.message.reply_text(
+        WELCOME_TEXT, parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await cmd_start(update, context)
+
+
+async def callback_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    topic = q.data.replace("help_", "")
+    helps = {
+        "username": "👤 <b>Username Araması</b>\n\n<code>/username john_doe</code>\n\nSherlock ve Maigret ile 400+ sitede kullanıcı adı arar.",
+        "email": "📧 <b>Email OSINT</b>\n\n<code>/email test@gmail.com</code>\n\nHolehe ile 120+ platformda kayıtlı hesapları bulur.",
+        "phone": "📱 <b>Telefon Sorgusu</b>\n\n<code>/phone +905551234567</code>\n\nNumara doğrulama, operatör, konum, saat dilimi.",
+        "ip": "🌐 <b>IP Sorgusu</b>\n\n<code>/ip 8.8.8.8</code>\n\nGeolocation, ISP, ASN bilgileri.",
+        "whois": "🔎 <b>WHOIS</b>\n\n<code>/whois example.com</code>\n\nDomain kayıt bilgileri.",
+        "dns": "📡 <b>DNS</b>\n\n<code>/dns example.com</code>\n\nA, AAAA, MX, NS, TXT, CNAME kayıtları.",
+        "breach": "🛡️ <b>Veri İhlali</b>\n\n<code>/breach test@gmail.com</code>\n\nHaveIBeenPwned üzerinden ihlal kontrolü.",
+        "headers": "🔗 <b>HTTP Headers</b>\n\n<code>/headers https://example.com</code>\n\nHTTP başlık ve güvenlik analizi.",
+    }
+    text = helps.get(topic, "Bilinmeyen komut.")
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML)
+
+
+# ══════════════════════════════════════════════════
+# USERNAME SEARCH (Sherlock via subprocess)
+# ══════════════════════════════════════════════════
+
+async def cmd_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/username kullanıcı_adı</code>", parse_mode=ParseMode.HTML)
+        return
+
+    username = context.args[0].strip()
+    if not re.match(r'^[a-zA-Z0-9._-]{1,64}$', username):
+        await update.message.reply_text("❌ Geçersiz kullanıcı adı formatı.")
+        return
+
+    await send_typing(update, context)
+    msg = await update.message.reply_text(f"🔍 <b>{username}</b> aranıyor...\n⏳ Bu işlem 30-60 saniye sürebilir.", parse_mode=ParseMode.HTML)
+
+    # Try sherlock first, fall back to maigret
+    results = await _run_sherlock(username)
+    tool_name = "Sherlock"
+
+    if not results:
+        results = await _run_maigret(username)
+        tool_name = "Maigret"
+
+    if results:
+        header = f"👤 <b>Username OSINT: {username}</b>\n🔧 Araç: {tool_name}\n📊 Bulunan: {len(results)} hesap\n\n"
+        lines = []
+        for site, url in results[:50]:  # limit to 50 for Telegram message
+            lines.append(f"✅ <b>{site}</b>\n   <a href=\"{url}\">{url}</a>")
+        body = "\n".join(lines)
+
+        if len(results) > 50:
+            body += f"\n\n... ve {len(results) - 50} site daha."
+
+        full = header + body
+        # Telegram message limit is 4096 chars
+        if len(full) > 4000:
+            # Send as file
+            file_content = f"Username OSINT Report: {username}\nTool: {tool_name}\nDate: {datetime.utcnow().isoformat()}\nFound: {len(results)} accounts\n\n"
+            for site, url in results:
+                file_content += f"[+] {site}: {url}\n"
+
+            fname = f"osint_{username}.txt"
+            fpath = f"/tmp/{fname}"
+            with open(fpath, "w") as f:
+                f.write(file_content)
+
+            await msg.edit_text(f"👤 <b>{username}</b> — {len(results)} hesap bulundu.\n📄 Sonuçlar dosya olarak gönderiliyor.", parse_mode=ParseMode.HTML)
+            await update.message.reply_document(
+                document=open(fpath, "rb"),
+                filename=fname,
+                caption=f"🔍 {username} — {tool_name} sonuçları"
+            )
+            os.unlink(fpath)
+        else:
+            await msg.edit_text(full, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    else:
+        await msg.edit_text(f"👤 <b>{username}</b>\n\n❌ Hiçbir hesap bulunamadı veya araç yüklü değil.\n\n💡 Sherlock veya Maigret'in sunucuda kurulu olduğundan emin olun:\n<code>pip install sherlock-project maigret</code>", parse_mode=ParseMode.HTML)
+
+
+async def _run_sherlock(username: str) -> list[tuple[str, str]]:
+    """Run sherlock CLI, return [(site, url), ...]"""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "sherlock", username, "--print-found", "--timeout", "15",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        output = stdout.decode(errors="replace")
+
+        results = []
+        for line in output.splitlines():
+            line = line.strip()
+            # sherlock output: [+] SiteName: https://...
+            m = re.match(r'\[\+\]\s*(.+?):\s*(https?://\S+)', line)
+            if m:
+                results.append((m.group(1).strip(), m.group(2).strip()))
+            # Also match: [*] SiteName: url
+            m2 = re.match(r'\[\*\]\s*(.+?):\s*(https?://\S+)', line)
+            if m2:
+                results.append((m2.group(1).strip(), m2.group(2).strip()))
+        return results
+    except (FileNotFoundError, asyncio.TimeoutError):
+        return []
+    except Exception as e:
+        logger.warning(f"Sherlock error: {e}")
+        return []
+
+
+async def _run_maigret(username: str) -> list[tuple[str, str]]:
+    """Run maigret CLI, return [(site, url), ...]"""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "maigret", username, "--timeout", "15", "--no-color",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
+        output = stdout.decode(errors="replace")
+
+        results = []
+        for line in output.splitlines():
+            line = line.strip()
+            # maigret: [+] SiteName - url  or  [+] SiteName: url
+            m = re.match(r'\[\+\]\s*(.+?)[\s:\-]+(https?://\S+)', line)
+            if m:
+                results.append((m.group(1).strip(), m.group(2).strip()))
+        return results
+    except (FileNotFoundError, asyncio.TimeoutError):
+        return []
+    except Exception as e:
+        logger.warning(f"Maigret error: {e}")
+        return []
+
+
+# ══════════════════════════════════════════════════
+# EMAIL OSINT (Holehe via subprocess)
+# ══════════════════════════════════════════════════
+
+async def cmd_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/email adres@example.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    email = context.args[0].strip().lower()
+    if not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', email):
+        await update.message.reply_text("❌ Geçersiz e-posta formatı.")
+        return
+
+    await send_typing(update, context)
+    msg = await update.message.reply_text(f"📧 <b>{email}</b> taranıyor...\n⏳ 120+ platform kontrol ediliyor.", parse_mode=ParseMode.HTML)
+
+    results = await _run_holehe(email)
+
+    if results is not None:
+        registered = [r for r in results if r["exists"]]
+        header = f"📧 <b>Email OSINT: {email}</b>\n📊 Kayıtlı: {len(registered)}/{len(results)} platform\n\n"
+
+        if registered:
+            lines = []
+            for r in registered[:40]:
+                rate = "🔒" if r.get("rate_limited") else "✅"
+                lines.append(f"{rate} <b>{r['site']}</b>")
+            body = "\n".join(lines)
+            if len(registered) > 40:
+                body += f"\n\n... ve {len(registered) - 40} platform daha."
+        else:
+            body = "Bu e-posta ile kayıtlı hesap bulunamadı."
+
+        await msg.edit_text(header + body, parse_mode=ParseMode.HTML)
+    else:
+        await msg.edit_text(
+            f"📧 <b>{email}</b>\n\n❌ Holehe çalıştırılamadı.\n\n💡 Kurulum:\n<code>pip install holehe</code>",
+            parse_mode=ParseMode.HTML
+        )
+
+
+async def _run_holehe(email: str) -> Optional[list[dict]]:
+    """Run holehe CLI, parse output."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "holehe", email,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        output = stdout.decode(errors="replace")
+
+        results = []
+        for line in output.splitlines():
+            line = line.strip()
+            # holehe output lines: [+] site.com (or similar)
+            if line.startswith("[+]"):
+                site = line.replace("[+]", "").strip().split()[0] if line.replace("[+]", "").strip() else ""
+                if site:
+                    results.append({"site": site, "exists": True, "rate_limited": False})
+            elif line.startswith("[x]") or line.startswith("[-]"):
+                site = line.replace("[x]", "").replace("[-]", "").strip().split()[0] if line.replace("[x]", "").replace("[-]", "").strip() else ""
+                if site:
+                    results.append({"site": site, "exists": False, "rate_limited": "rate" in line.lower()})
+
+        return results if results else None
+    except (FileNotFoundError, asyncio.TimeoutError):
+        return None
+    except Exception as e:
+        logger.warning(f"Holehe error: {e}")
+        return None
+
+
+# ══════════════════════════════════════════════════
+# PHONE NUMBER OSINT
+# ══════════════════════════════════════════════════
+
+async def cmd_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/phone +905551234567</code>", parse_mode=ParseMode.HTML)
+        return
+
+    raw = " ".join(context.args).strip()
+    await send_typing(update, context)
+
+    try:
+        parsed = phonenumbers.parse(raw, None)
+    except phonenumbers.NumberParseException:
+        # Try with + prefix
+        try:
+            parsed = phonenumbers.parse("+" + raw.lstrip("+"), None)
+        except phonenumbers.NumberParseException:
+            await update.message.reply_text("❌ Geçersiz telefon numarası. E.164 formatı kullanın: <code>+905551234567</code>", parse_mode=ParseMode.HTML)
+            return
+
+    is_valid = phonenumbers.is_valid_number(parsed)
+    is_possible = phonenumbers.is_possible_number(parsed)
+    international = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+    e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+    national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
+    country = geocoder.description_for_number(parsed, "tr") or geocoder.description_for_number(parsed, "en")
+    carrier_name = carrier.name_for_number(parsed, "tr") or carrier.name_for_number(parsed, "en")
+    timezones = pn_tz.time_zones_for_number(parsed)
+    num_type = phonenumbers.number_type(parsed)
+
+    type_map = {
+        phonenumbers.PhoneNumberType.MOBILE: "📱 Mobil",
+        phonenumbers.PhoneNumberType.FIXED_LINE: "☎️ Sabit hat",
+        phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "📞 Sabit/Mobil",
+        phonenumbers.PhoneNumberType.TOLL_FREE: "🆓 Ücretsiz hat",
+        phonenumbers.PhoneNumberType.PREMIUM_RATE: "💰 Premium hat",
+        phonenumbers.PhoneNumberType.VOIP: "🌐 VoIP",
+        phonenumbers.PhoneNumberType.PERSONAL_NUMBER: "👤 Kişisel",
+    }
+    type_str = type_map.get(num_type, "❓ Bilinmiyor")
+
+    text = f"""📱 <b>Telefon OSINT</b>
+
+<b>Numara:</b> {international}
+<b>E.164:</b> <code>{e164}</code>
+<b>Ulusal:</b> {national}
+<b>Geçerli:</b> {"✅ Evet" if is_valid else "❌ Hayır"}
+<b>Olası:</b> {"✅ Evet" if is_possible else "❌ Hayır"}
+<b>Tür:</b> {type_str}
+<b>Ülke/Bölge:</b> {country or "Bilinmiyor"}
+<b>Operatör:</b> {carrier_name or "Bilinmiyor"}
+<b>Saat Dilimi:</b> {', '.join(timezones) if timezones else "Bilinmiyor"}
+<b>Ülke Kodu:</b> +{parsed.country_code}
+
+🔗 <b>OSINT Linkleri:</b>
+• <a href="https://www.google.com/search?q={e164}">Google</a>
+• <a href="https://www.truecaller.com/search/tr/{e164.lstrip('+')}">Truecaller</a>
+• <a href="https://sync.me/search/?number={e164}">Sync.me</a>
+"""
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ══════════════════════════════════════════════════
+# IP ADDRESS OSINT
+# ══════════════════════════════════════════════════
+
+async def cmd_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/ip 8.8.8.8</code>", parse_mode=ParseMode.HTML)
+        return
+
+    ip = context.args[0].strip()
+    # Basic IP validation
+    try:
+        socket.inet_pton(socket.AF_INET, ip)
+    except socket.error:
+        try:
+            socket.inet_pton(socket.AF_INET6, ip)
+        except socket.error:
+            await update.message.reply_text("❌ Geçersiz IP adresi.")
+            return
+
+    await send_typing(update, context)
+
+    # Use ip-api.com (free, no key, 45 req/min)
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"http://ip-api.com/json/{ip}?fields=status,message,continent,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query")
+            data = r.json()
+    except Exception as e:
+        await update.message.reply_text(f"❌ IP sorgusu başarısız: {e}")
+        return
+
+    if data.get("status") != "success":
+        await update.message.reply_text(f"❌ IP bulunamadı: {data.get('message', 'Unknown error')}")
+        return
+
+    flags = []
+    if data.get("mobile"):
+        flags.append("📱 Mobil")
+    if data.get("proxy"):
+        flags.append("🔒 Proxy/VPN")
+    if data.get("hosting"):
+        flags.append("🏢 Hosting/DC")
+
+    text = f"""🌐 <b>IP OSINT: {ip}</b>
+
+<b>Ülke:</b> {data.get('country', '?')} ({data.get('countryCode', '?')})
+<b>Bölge:</b> {data.get('regionName', '?')}
+<b>Şehir:</b> {data.get('city', '?')}
+<b>Posta Kodu:</b> {data.get('zip', '?')}
+<b>Koordinat:</b> {data.get('lat', '?')}, {data.get('lon', '?')}
+<b>Saat Dilimi:</b> {data.get('timezone', '?')}
+
+<b>ISP:</b> {data.get('isp', '?')}
+<b>Organizasyon:</b> {data.get('org', '?')}
+<b>ASN:</b> {data.get('as', '?')}
+<b>Reverse DNS:</b> {data.get('reverse', '?') or 'Yok'}
+
+<b>Bayraklar:</b> {', '.join(flags) if flags else 'Yok'}
+
+🔗 <b>Detaylı Bilgi:</b>
+• <a href="https://www.shodan.io/host/{ip}">Shodan</a>
+• <a href="https://www.virustotal.com/gui/ip-address/{ip}">VirusTotal</a>
+• <a href="https://censys.io/ipv4/{ip}">Censys</a>
+• <a href="https://www.abuseipdb.com/check/{ip}">AbuseIPDB</a>
+"""
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ══════════════════════════════════════════════════
+# WHOIS
+# ══════════════════════════════════════════════════
+
+async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/whois example.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    domain = context.args[0].strip().lower()
+    # Remove protocol if present
+    domain = re.sub(r'^https?://', '', domain).split('/')[0]
+
+    await send_typing(update, context)
+
+    try:
+        w = python_whois.whois(domain)
+    except Exception as e:
+        await update.message.reply_text(f"❌ WHOIS sorgusu başarısız: {e}")
+        return
+
+    def fmt_date(d):
+        if isinstance(d, list):
+            d = d[0] if d else None
+        if d:
+            return d.strftime("%Y-%m-%d") if hasattr(d, 'strftime') else str(d)
+        return "Bilinmiyor"
+
+    def fmt_list(v):
+        if isinstance(v, list):
+            return ", ".join(str(x) for x in v[:5])
+        return str(v) if v else "Bilinmiyor"
+
+    text = f"""🔎 <b>WHOIS: {domain}</b>
+
+<b>Kayıtlı:</b> {fmt_list(w.get('registrar'))}
+<b>Oluşturulma:</b> {fmt_date(w.get('creation_date'))}
+<b>Güncelleme:</b> {fmt_date(w.get('updated_date'))}
+<b>Bitiş:</b> {fmt_date(w.get('expiration_date'))}
+
+<b>İsim Sunucuları:</b>
+{chr(10).join('• ' + ns for ns in (w.get('name_servers') or ['Bilinmiyor'])[:6])}
+
+<b>Durum:</b> {fmt_list(w.get('status'))}
+<b>Ülke:</b> {w.get('country') or 'Bilinmiyor'}
+<b>Organizasyon:</b> {w.get('org') or 'Bilinmiyor'}
+<b>E-posta:</b> {fmt_list(w.get('emails'))}
+<b>DNSSEC:</b> {w.get('dnssec') or 'Bilinmiyor'}
+"""
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ══════════════════════════════════════════════════
+# DNS RECORDS
+# ══════════════════════════════════════════════════
+
+async def cmd_dns(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/dns example.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    domain = context.args[0].strip().lower()
+    domain = re.sub(r'^https?://', '', domain).split('/')[0]
+
+    await send_typing(update, context)
+
+    record_types = ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]
+    results = {}
+
+    for rtype in record_types:
+        try:
+            answers = dns.resolver.resolve(domain, rtype)
+            results[rtype] = [str(r) for r in answers]
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.resolver.NoNameservers, dns.exception.Timeout):
+            pass
+        except Exception:
+            pass
+
+    if not results:
+        await update.message.reply_text(f"❌ <b>{domain}</b> için DNS kaydı bulunamadı.", parse_mode=ParseMode.HTML)
+        return
+
+    text = f"📡 <b>DNS Kayıtları: {domain}</b>\n\n"
+    for rtype, records in results.items():
+        text += f"<b>{rtype}:</b>\n"
+        for r in records[:5]:
+            text += f"  <code>{r}</code>\n"
+        text += "\n"
+
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+# ══════════════════════════════════════════════════
+# DATA BREACH CHECK (HaveIBeenPwned)
+# ══════════════════════════════════════════════════
+
+async def cmd_breach(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/breach email@example.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    email = context.args[0].strip().lower()
+    await send_typing(update, context)
+
+    if HIBP_API_KEY:
+        # Use official HIBP API
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(
+                    f"https://haveibeenpwned.com/api/v3/breachedaccount/{email}",
+                    headers={
+                        "hibp-api-key": HIBP_API_KEY,
+                        "user-agent": "mc1h-osint-bot"
+                    },
+                    params={"truncateResponse": "false"}
+                )
+
+            if r.status_code == 200:
+                breaches = r.json()
+                text = f"🛡️ <b>Veri İhlali: {email}</b>\n⚠️ <b>{len(breaches)} ihlal bulundu!</b>\n\n"
+                for b in breaches[:15]:
+                    date = b.get("BreachDate", "?")
+                    name = b.get("Name", "?")
+                    count = b.get("PwnCount", 0)
+                    classes = ", ".join(b.get("DataClasses", [])[:5])
+                    text += f"🔴 <b>{name}</b> ({date})\n   📊 {count:,} kayıt\n   📋 {classes}\n\n"
+                if len(breaches) > 15:
+                    text += f"... ve {len(breaches) - 15} ihlal daha."
+                await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+            elif r.status_code == 404:
+                await update.message.reply_text(f"🛡️ <b>{email}</b>\n\n✅ Bilinen bir veri ihlalinde bulunamadı.", parse_mode=ParseMode.HTML)
+            else:
+                await update.message.reply_text(f"❌ HIBP API hatası: {r.status_code}")
+        except Exception as e:
+            await update.message.reply_text(f"❌ HIBP sorgusu başarısız: {e}")
+    else:
+        # No API key — provide links
+        text = f"""🛡️ <b>Veri İhlali Kontrolü: {email}</b>
+
+⚠️ HIBP API anahtarı yapılandırılmamış. Manuel kontrol:
+
+🔗 <a href="https://haveibeenpwned.com/account/{email}">HaveIBeenPwned</a>
+🔗 <a href="https://breachdirectory.org/">BreachDirectory</a>
+🔗 <a href="https://leakcheck.io/">LeakCheck</a>
+
+💡 HIBP API key eklemek için:
+<code>HIBP_API_KEY=your_key</code> ortam değişkenini ayarlayın.
+"""
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ══════════════════════════════════════════════════
+# HTTP HEADERS ANALYSIS
+# ══════════════════════════════════════════════════
+
+async def cmd_headers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if rate_limit(update.effective_user.id):
+        await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/headers https://example.com</code>", parse_mode=ParseMode.HTML)
+        return
+
+    url = context.args[0].strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    await send_typing(update, context)
+
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True, verify=False) as client:
+            r = await client.head(url)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Bağlantı hatası: {e}")
+        return
+
+    # Security headers check
+    security_headers = {
+        "Strict-Transport-Security": ("HSTS", "🟢", "🔴"),
+        "Content-Security-Policy": ("CSP", "🟢", "🔴"),
+        "X-Frame-Options": ("X-Frame-Options", "🟢", "🔴"),
+        "X-Content-Type-Options": ("X-Content-Type-Options", "🟢", "🔴"),
+        "X-XSS-Protection": ("XSS Protection", "🟢", "⚪"),
+        "Referrer-Policy": ("Referrer-Policy", "🟢", "🟡"),
+        "Permissions-Policy": ("Permissions-Policy", "🟢", "🟡"),
+    }
+
+    text = f"🔗 <b>HTTP Analizi: {url}</b>\n<b>Durum:</b> {r.status_code}\n\n"
+
+    # Server info
+    server = r.headers.get("Server", "Gizli")
+    powered = r.headers.get("X-Powered-By", "Gizli")
+    text += f"<b>Server:</b> {server}\n<b>X-Powered-By:</b> {powered}\n\n"
+
+    # Security check
+    text += "<b>🔒 Güvenlik Başlıkları:</b>\n"
+    for header, (name, present_icon, missing_icon) in security_headers.items():
+        val = r.headers.get(header)
+        if val:
+            text += f"{present_icon} {name}: <code>{val[:60]}</code>\n"
+        else:
+            text += f"{missing_icon} {name}: Eksik\n"
+
+    # Interesting headers
+    text += "\n<b>📋 Diğer Başlıklar:</b>\n"
+    skip = set(h.lower() for h in security_headers.keys()) | {"server", "x-powered-by"}
+    for k, v in list(r.headers.items())[:15]:
+        if k.lower() not in skip:
+            text += f"<code>{k}</code>: {v[:80]}\n"
+
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ══════════════════════════════════════════════════
+# HASH GENERATOR
+# ══════════════════════════════════════════════════
+
+async def cmd_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Kullanım: <code>/hash metin</code>", parse_mode=ParseMode.HTML)
+        return
+
+    text = " ".join(context.args)
+    data = text.encode("utf-8")
+
+    result = f"""🔐 <b>Hash Üretici</b>
+
+<b>Girdi:</b> <code>{text[:100]}</code>
+
+<b>MD5:</b>
+<code>{hashlib.md5(data).hexdigest()}</code>
+
+<b>SHA-1:</b>
+<code>{hashlib.sha1(data).hexdigest()}</code>
+
+<b>SHA-256:</b>
+<code>{hashlib.sha256(data).hexdigest()}</code>
+
+<b>SHA-512:</b>
+<code>{hashlib.sha512(data).hexdigest()}</code>
+"""
+    await update.message.reply_text(result, parse_mode=ParseMode.HTML)
+
+
+# ══════════════════════════════════════════════════
+# MAIN
+# ══════════════════════════════════════════════════
+
+def main():
+    if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        print("❌ BOT_TOKEN ayarlanmamış!")
+        print("Kullanım: BOT_TOKEN=your_token python bot.py")
+        sys.exit(1)
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    # Command handlers
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("username", cmd_username))
+    app.add_handler(CommandHandler("email", cmd_email))
+    app.add_handler(CommandHandler("phone", cmd_phone))
+    app.add_handler(CommandHandler("ip", cmd_ip))
+    app.add_handler(CommandHandler("whois", cmd_whois))
+    app.add_handler(CommandHandler("dns", cmd_dns))
+    app.add_handler(CommandHandler("breach", cmd_breach))
+    app.add_handler(CommandHandler("headers", cmd_headers))
+    app.add_handler(CommandHandler("hash", cmd_hash))
+
+    # Callback handler for inline buttons
+    app.add_handler(CallbackQueryHandler(callback_help, pattern=r"^help_"))
+
+    logger.info("🤖 OSINT Bot başlatılıyor...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

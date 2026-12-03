@@ -1,0 +1,17 @@
+[Unit]
+Description=mc1h OSINT Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+User=osint
+WorkingDirectory=/opt/osint-bot
+ExecStart=/usr/bin/python3 /opt/osint-bot/bot.py
+Restart=always
+RestartSec=5
+Environment=BOT_TOKEN=YOUR_TOKEN_HERE
+Environment=HIBP_API_KEY=
+Environment=IPINFO_TOKEN=
+
+[Install]
+WantedBy=multi-user.target
