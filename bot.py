@@ -38,7 +38,7 @@ import httpx
 # CONFIG
 # ══════════════════════════════════════════════════
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9269448739:AAFTr76GUcyPobp8LgyfotO5qK4vSWceXdg")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9269448739:AAFo5z3VJQbw5GuJS5_B7RZbhPriVIPbK8M")
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
 HIBP_API_KEY = os.environ.get("HIBP_API_KEY", "")  # haveibeenpwned.com API key (optional)
 IPINFO_TOKEN = os.environ.get("IPINFO_TOKEN", "")  # ipinfo.io token (optional, raises limit)
