@@ -15,6 +15,8 @@ import re
 import hashlib
 from datetime import datetime
 from typing import Optional
+from threading import Thread
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # --- Telegram ---
 from telegram import (
@@ -738,6 +740,26 @@ async def cmd_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ══════════════════════════════════════════════════
+# HEALTH CHECK SERVER (Render free tier needs a port)
+# ══════════════════════════════════════════════════
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"OSINT Bot OK")
+    def log_message(self, format, *args):
+        pass  # suppress access logs
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    logger.info(f"Health check server on port {port}")
+    server.serve_forever()
+
+
+# ══════════════════════════════════════════════════
 # MAIN
 # ══════════════════════════════════════════════════
 
@@ -746,6 +768,10 @@ def main():
         print("❌ BOT_TOKEN ayarlanmamış!")
         print("Kullanım: BOT_TOKEN=your_token python bot.py")
         sys.exit(1)
+
+    # Start health check server in background thread (for Render free tier)
+    health_thread = Thread(target=run_health_server, daemon=True)
+    health_thread.start()
 
     app = Application.builder().token(BOT_TOKEN).build()
 

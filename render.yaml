@@ -1,9 +1,10 @@
 services:
-  - type: worker
+  - type: web
     name: osint-bot
     runtime: docker
     repo: https://github.com/metehantecer42-debug/nexus-hub
     branch: main
+    plan: free
     envVars:
       - key: BOT_TOKEN
         sync: false
