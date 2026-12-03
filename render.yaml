@@ -1,0 +1,13 @@
+services:
+  - type: worker
+    name: osint-bot
+    runtime: docker
+    repo: https://github.com/metehantecer42-debug/nexus-hub
+    branch: main
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: HIBP_API_KEY
+        sync: false
+      - key: IPINFO_TOKEN
+        sync: false
