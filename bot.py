@@ -44,6 +44,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "9269448739:AAFo5z3VJQbw5GuJS5_B7RZbhPri
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
 HIBP_API_KEY = os.environ.get("HIBP_API_KEY", "")  # haveibeenpwned.com API key (optional)
 IPINFO_TOKEN = os.environ.get("IPINFO_TOKEN", "")  # ipinfo.io token (optional, raises limit)
+BOT_PASSWORD = os.environ.get("BOT_PASSWORD", "nexus2024")  # Login password
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
@@ -52,6 +53,9 @@ logger = logging.getLogger("osint_bot")
 # Rate limiting: per-user cooldown in seconds
 USER_COOLDOWN = 5
 _last_use: dict[int, float] = {}
+
+# Authenticated users (user_id set, persists until bot restart)
+_authenticated_users: set[int] = set()
 
 # ══════════════════════════════════════════════════
 # HELPERS
@@ -82,6 +86,75 @@ async def send_typing(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ══════════════════════════════════════════════════
+# AUTH SYSTEM
+# ══════════════════════════════════════════════════
+
+def is_authenticated(user_id: int) -> bool:
+    """Check if user has logged in."""
+    if ADMIN_IDS and user_id in ADMIN_IDS:
+        return True
+    return user_id in _authenticated_users
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /login <password>"""
+    user_id = update.effective_user.id
+
+    if is_authenticated(user_id):
+        await update.message.reply_text("✅ Zaten giriş yapmışsın.")
+        return
+
+    if not context.args:
+        await update.message.reply_text("🔐 Kullanım: /login <şifre>")
+        return
+
+    password = " ".join(context.args)
+
+    # Delete the message containing the password for security
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if password == BOT_PASSWORD:
+        _authenticated_users.add(user_id)
+        logger.info(f"User {user_id} authenticated successfully")
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="✅ Giriş başarılı! Artık tüm komutları kullanabilirsin.\n\n"
+                 "Çıkış yapmak için: /logout"
+        )
+    else:
+        logger.warning(f"Failed login attempt by user {user_id}")
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="❌ Yanlış şifre."
+        )
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /logout"""
+    user_id = update.effective_user.id
+    if user_id in _authenticated_users:
+        _authenticated_users.discard(user_id)
+        await update.message.reply_text("🔒 Çıkış yapıldı.")
+    else:
+        await update.message.reply_text("ℹ️ Zaten giriş yapmamıştın.")
+
+
+async def require_auth(update: Update) -> bool:
+    """Returns True if user is NOT authenticated (should block)."""
+    user_id = update.effective_user.id
+    if not is_authenticated(user_id):
+        await update.message.reply_text(
+            "🔒 Bu botu kullanmak için giriş yapmalısın.\n\n"
+            "Kullanım: /login <şifre>"
+        )
+        return True
+    return False
+
+
+# ══════════════════════════════════════════════════
 # /start & /help
 # ══════════════════════════════════════════════════
 
@@ -89,6 +162,8 @@ WELCOME_TEXT = """
 🔍 <b>OSINT Bot</b> — mc1h
 
 Açık kaynak istihbarat aracı.
+
+🔐 <b>Giriş:</b> /login &lt;şifre&gt;
 
 <b>Komutlar:</b>
 /username &lt;kullanıcı_adı&gt; — Kullanıcı adı araması (Sherlock/Maigret)
@@ -100,6 +175,7 @@ Açık kaynak istihbarat aracı.
 /breach &lt;email&gt; — Veri ihlali kontrolü (HIBP)
 /headers &lt;url&gt; — HTTP başlık analizi
 /hash &lt;metin&gt; — Hash üretici (MD5/SHA1/SHA256)
+/logout — Çıkış yap
 /help — Bu menü
 
 ⚠️ Yalnızca yasal ve etik amaçlarla kullanın.
@@ -148,6 +224,8 @@ async def callback_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -269,6 +347,8 @@ async def _run_maigret(username: str) -> list[tuple[str, str]]:
 # ══════════════════════════════════════════════════
 
 async def cmd_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -347,6 +427,8 @@ async def _run_holehe(email: str) -> Optional[list[dict]]:
 # ══════════════════════════════════════════════════
 
 async def cmd_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -415,6 +497,8 @@ async def cmd_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -487,6 +571,8 @@ async def cmd_ip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -543,6 +629,8 @@ async def cmd_whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_dns(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -587,6 +675,8 @@ async def cmd_dns(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_breach(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -650,6 +740,8 @@ async def cmd_breach(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_headers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if rate_limit(update.effective_user.id):
         await update.message.reply_text("⏳ Lütfen birkaç saniye bekleyin.")
         return
@@ -713,6 +805,8 @@ async def cmd_headers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════════════════════════════════════════
 
 async def cmd_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await require_auth(update):
+        return
     if not context.args:
         await update.message.reply_text("Kullanım: <code>/hash metin</code>", parse_mode=ParseMode.HTML)
         return
@@ -774,6 +868,10 @@ def main():
     health_thread.start()
 
     app = Application.builder().token(BOT_TOKEN).build()
+
+    # Auth handlers
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("logout", cmd_logout))
 
     # Command handlers
     app.add_handler(CommandHandler("start", cmd_start))
