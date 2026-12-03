@@ -10,7 +10,6 @@ import json
 import asyncio
 import socket
 import logging
-import subprocess
 import re
 import hashlib
 from datetime import datetime
@@ -237,8 +236,44 @@ async def callback_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ══════════════════════════════════════════════════
-# USERNAME SEARCH (Sherlock via subprocess)
+# USERNAME SEARCH (lightweight HTTP check)
 # ══════════════════════════════════════════════════
+
+# Sites to check with URL pattern and expected status for existing user
+USERNAME_SITES = {
+    "Instagram": "https://www.instagram.com/{}/",
+    "Twitter/X": "https://x.com/{}",
+    "GitHub": "https://github.com/{}",
+    "Reddit": "https://www.reddit.com/user/{}/",
+    "TikTok": "https://www.tiktok.com/@{}",
+    "Pinterest": "https://www.pinterest.com/{}/",
+    "Medium": "https://medium.com/@{}",
+    "DeviantArt": "https://www.deviantart.com/{}",
+    "Imgur": "https://imgur.com/user/{}",
+    "SoundCloud": "https://soundcloud.com/{}",
+    "Spotify": "https://open.spotify.com/user/{}",
+    "Steam": "https://steamcommunity.com/id/{}",
+    "Twitch": "https://www.twitch.tv/{}",
+    "YouTube": "https://www.youtube.com/@{}",
+    "VK": "https://vk.com/{}",
+    "GitLab": "https://gitlab.com/{}",
+    "Replit": "https://replit.com/@{}",
+    "Patreon": "https://www.patreon.com/{}",
+    "Telegram": "https://t.me/{}",
+    "LinkedIn": "https://www.linkedin.com/in/{}/",
+    "Flickr": "https://www.flickr.com/people/{}/",
+    "Roblox (forum)": "https://www.roblox.com/user.aspx?username={}",
+    "Duolingo": "https://www.duolingo.com/profile/{}",
+    "Chess.com": "https://www.chess.com/member/{}",
+    "Lichess": "https://lichess.org/@/{}",
+    "HackerRank": "https://www.hackerrank.com/{}",
+    "LeetCode": "https://leetcode.com/{}",
+    "Gravatar": "https://en.gravatar.com/{}",
+    "About.me": "https://about.me/{}",
+    "Keybase": "https://keybase.io/{}",
+    "Trello": "https://trello.com/{}",
+}
+
 
 async def cmd_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await require_auth(update):
@@ -257,111 +292,76 @@ async def cmd_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await send_typing(update, context)
-    msg = await update.message.reply_text(f"🔍 <b>{username}</b> aranıyor...\n⏳ Bu işlem 30-60 saniye sürebilir.", parse_mode=ParseMode.HTML)
+    msg = await update.message.reply_text(
+        f"🔍 <b>{username}</b> aranıyor...\n⏳ {len(USERNAME_SITES)} site kontrol ediliyor.",
+        parse_mode=ParseMode.HTML
+    )
 
-    # Try sherlock first, fall back to maigret
-    results = await _run_sherlock(username)
-    tool_name = "Sherlock"
+    found = []
+    not_found = []
 
-    if not results:
-        results = await _run_maigret(username)
-        tool_name = "Maigret"
+    async with httpx.AsyncClient(
+        timeout=10, follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    ) as client:
+        async def check_site(site_name, url_template):
+            url = url_template.format(username)
+            try:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    # Extra check: some sites return 200 with "not found" page
+                    body_lower = resp.text[:2000].lower()
+                    not_found_indicators = ["not found", "doesn't exist", "page not found",
+                                           "user not found", "no user", "404", "sayfa bulunamadı"]
+                    if any(ind in body_lower for ind in not_found_indicators):
+                        not_found.append(site_name)
+                    else:
+                        found.append((site_name, url))
+                else:
+                    not_found.append(site_name)
+            except Exception:
+                not_found.append(site_name)
 
-    if results:
-        header = f"👤 <b>Username OSINT: {username}</b>\n🔧 Araç: {tool_name}\n📊 Bulunan: {len(results)} hesap\n\n"
+        tasks = [check_site(name, tmpl) for name, tmpl in USERNAME_SITES.items()]
+        await asyncio.gather(*tasks)
+
+    if found:
+        header = f"👤 <b>Username OSINT: {username}</b>\n📊 Bulunan: {len(found)}/{len(USERNAME_SITES)} site\n\n"
         lines = []
-        for site, url in results[:50]:  # limit to 50 for Telegram message
+        for site, url in sorted(found):
             lines.append(f"✅ <b>{site}</b>\n   <a href=\"{url}\">{url}</a>")
         body = "\n".join(lines)
 
-        if len(results) > 50:
-            body += f"\n\n... ve {len(results) - 50} site daha."
-
         full = header + body
-        # Telegram message limit is 4096 chars
         if len(full) > 4000:
-            # Send as file
-            file_content = f"Username OSINT Report: {username}\nTool: {tool_name}\nDate: {datetime.utcnow().isoformat()}\nFound: {len(results)} accounts\n\n"
-            for site, url in results:
+            file_content = f"Username OSINT Report: {username}\nDate: {datetime.utcnow().isoformat()}\nFound: {len(found)} accounts\n\n"
+            for site, url in sorted(found):
                 file_content += f"[+] {site}: {url}\n"
-
             fname = f"osint_{username}.txt"
             fpath = f"/tmp/{fname}"
             with open(fpath, "w") as f:
                 f.write(file_content)
-
-            await msg.edit_text(f"👤 <b>{username}</b> — {len(results)} hesap bulundu.\n📄 Sonuçlar dosya olarak gönderiliyor.", parse_mode=ParseMode.HTML)
-            await update.message.reply_document(
-                document=open(fpath, "rb"),
-                filename=fname,
-                caption=f"🔍 {username} — {tool_name} sonuçları"
-            )
+            await msg.edit_text(f"👤 <b>{username}</b> — {len(found)} hesap bulundu.", parse_mode=ParseMode.HTML)
+            await update.message.reply_document(document=open(fpath, "rb"), filename=fname)
             os.unlink(fpath)
         else:
             await msg.edit_text(full, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     else:
-        await msg.edit_text(f"👤 <b>{username}</b>\n\n❌ Hiçbir hesap bulunamadı veya araç yüklü değil.\n\n💡 Sherlock veya Maigret'in sunucuda kurulu olduğundan emin olun:\n<code>pip install sherlock-project maigret</code>", parse_mode=ParseMode.HTML)
-
-
-async def _run_sherlock(username: str) -> list[tuple[str, str]]:
-    """Run sherlock CLI, return [(site, url), ...]"""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "sherlock", username, "--print-found", "--timeout", "15",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-        output = stdout.decode(errors="replace")
-
-        results = []
-        for line in output.splitlines():
-            line = line.strip()
-            # sherlock output: [+] SiteName: https://...
-            m = re.match(r'\[\+\]\s*(.+?):\s*(https?://\S+)', line)
-            if m:
-                results.append((m.group(1).strip(), m.group(2).strip()))
-            # Also match: [*] SiteName: url
-            m2 = re.match(r'\[\*\]\s*(.+?):\s*(https?://\S+)', line)
-            if m2:
-                results.append((m2.group(1).strip(), m2.group(2).strip()))
-        return results
-    except (FileNotFoundError, asyncio.TimeoutError):
-        return []
-    except Exception as e:
-        logger.warning(f"Sherlock error: {e}")
-        return []
-
-
-async def _run_maigret(username: str) -> list[tuple[str, str]]:
-    """Run maigret CLI, return [(site, url), ...]"""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "maigret", username, "--timeout", "15", "--no-color",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
-        output = stdout.decode(errors="replace")
-
-        results = []
-        for line in output.splitlines():
-            line = line.strip()
-            # maigret: [+] SiteName - url  or  [+] SiteName: url
-            m = re.match(r'\[\+\]\s*(.+?)[\s:\-]+(https?://\S+)', line)
-            if m:
-                results.append((m.group(1).strip(), m.group(2).strip()))
-        return results
-    except (FileNotFoundError, asyncio.TimeoutError):
-        return []
-    except Exception as e:
-        logger.warning(f"Maigret error: {e}")
-        return []
+        await msg.edit_text(f"👤 <b>{username}</b>\n\n❌ Hiçbir hesap bulunamadı.", parse_mode=ParseMode.HTML)
 
 
 # ══════════════════════════════════════════════════
-# EMAIL OSINT (Holehe via subprocess)
+# EMAIL OSINT (lightweight HTTP check)
 # ══════════════════════════════════════════════════
+
+# Check email registration via password reset / signup endpoints
+EMAIL_PLATFORMS = {
+    "Twitter/X": "https://api.twitter.com/i/users/email_available.json?email={}",
+    "Spotify": "https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&email={}",
+    "Pinterest": "https://www.pinterest.com/resource/EmailExistsResource/get/?data={{\"options\":{{\"email\":\"{}\"}}}}",
+    "GitHub": "https://github.com/signup_check/email?value={}",
+    "Gravatar": "https://en.gravatar.com/{}.json",
+}
 
 async def cmd_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await require_auth(update):
@@ -380,63 +380,55 @@ async def cmd_email(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await send_typing(update, context)
-    msg = await update.message.reply_text(f"📧 <b>{email}</b> taranıyor...\n⏳ 120+ platform kontrol ediliyor.", parse_mode=ParseMode.HTML)
+    msg = await update.message.reply_text(f"📧 <b>{email}</b> taranıyor...", parse_mode=ParseMode.HTML)
 
-    results = await _run_holehe(email)
-
-    if results is not None:
-        registered = [r for r in results if r["exists"]]
-        header = f"📧 <b>Email OSINT: {email}</b>\n📊 Kayıtlı: {len(registered)}/{len(results)} platform\n\n"
-
-        if registered:
-            lines = []
-            for r in registered[:40]:
-                rate = "🔒" if r.get("rate_limited") else "✅"
-                lines.append(f"{rate} <b>{r['site']}</b>")
-            body = "\n".join(lines)
-            if len(registered) > 40:
-                body += f"\n\n... ve {len(registered) - 40} platform daha."
-        else:
-            body = "Bu e-posta ile kayıtlı hesap bulunamadı."
-
-        await msg.edit_text(header + body, parse_mode=ParseMode.HTML)
-    else:
-        await msg.edit_text(
-            f"📧 <b>{email}</b>\n\n❌ Holehe çalıştırılamadı.\n\n💡 Kurulum:\n<code>pip install holehe</code>",
-            parse_mode=ParseMode.HTML
-        )
-
-
-async def _run_holehe(email: str) -> Optional[list[dict]]:
-    """Run holehe CLI, parse output."""
+    # Basic email validation via DNS MX check
+    domain = email.split("@")[1]
+    mx_valid = False
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "holehe", email,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-        output = stdout.decode(errors="replace")
+        mx_records = dns.resolver.resolve(domain, "MX")
+        mx_valid = len(mx_records) > 0
+    except Exception:
+        pass
 
-        results = []
-        for line in output.splitlines():
-            line = line.strip()
-            # holehe output lines: [+] site.com (or similar)
-            if line.startswith("[+]"):
-                site = line.replace("[+]", "").strip().split()[0] if line.replace("[+]", "").strip() else ""
-                if site:
-                    results.append({"site": site, "exists": True, "rate_limited": False})
-            elif line.startswith("[x]") or line.startswith("[-]"):
-                site = line.replace("[x]", "").replace("[-]", "").strip().split()[0] if line.replace("[x]", "").replace("[-]", "").strip() else ""
-                if site:
-                    results.append({"site": site, "exists": False, "rate_limited": "rate" in line.lower()})
+    # Check Gravatar
+    gravatar_hash = hashlib.md5(email.encode()).hexdigest()
+    gravatar_found = False
+    async with httpx.AsyncClient(timeout=10, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        try:
+            resp = await client.get(f"https://en.gravatar.com/{gravatar_hash}.json")
+            gravatar_found = resp.status_code == 200
+        except Exception:
+            pass
 
-        return results if results else None
-    except (FileNotFoundError, asyncio.TimeoutError):
-        return None
-    except Exception as e:
-        logger.warning(f"Holehe error: {e}")
-        return None
+    lines = []
+    lines.append(f"📧 <b>Email OSINT: {email}</b>\n")
+    lines.append(f"📬 Domain: <code>{domain}</code>")
+    lines.append(f"📮 MX Kayıt: {'✅ Geçerli' if mx_valid else '❌ MX kaydı yok'}")
+    lines.append(f"🖼 Gravatar: {'✅ Profil bulundu' if gravatar_found else '❌ Profil yok'}")
+
+    # Email format analysis
+    local_part = email.split("@")[0]
+    lines.append(f"\n🔎 <b>Analiz:</b>")
+    lines.append(f"   Yerel kısım: <code>{local_part}</code>")
+    lines.append(f"   Uzunluk: {len(local_part)} karakter")
+
+    # Common provider info
+    provider_info = {
+        "gmail.com": "Google Gmail",
+        "outlook.com": "Microsoft Outlook",
+        "hotmail.com": "Microsoft Hotmail",
+        "yahoo.com": "Yahoo Mail",
+        "icloud.com": "Apple iCloud",
+        "protonmail.com": "ProtonMail (şifreli)",
+        "proton.me": "ProtonMail (şifreli)",
+        "yandex.com": "Yandex Mail",
+        "mail.ru": "Mail.ru",
+    }
+    if domain in provider_info:
+        lines.append(f"   Sağlayıcı: {provider_info[domain]}")
+
+    await msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # ══════════════════════════════════════════════════
