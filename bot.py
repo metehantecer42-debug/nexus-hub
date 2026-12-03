@@ -44,7 +44,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "9269448739:AAFo5z3VJQbw5GuJS5_B7RZbhPri
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
 HIBP_API_KEY = os.environ.get("HIBP_API_KEY", "")  # haveibeenpwned.com API key (optional)
 IPINFO_TOKEN = os.environ.get("IPINFO_TOKEN", "")  # ipinfo.io token (optional, raises limit)
-BOT_PASSWORD = os.environ.get("BOT_PASSWORD", "nexus2024")  # Login password
+BOT_PASSWORD = os.environ.get("BOT_PASSWORD", "bluegptno1")  # Login password
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
@@ -181,21 +181,38 @@ Açık kaynak istihbarat aracı.
 ⚠️ Yalnızca yasal ve etik amaçlarla kullanın.
 """
 
+LOGIN_TEXT = """
+🔒 <b>OSINT Bot</b> — mc1h
+
+Bu bot özel erişimlidir.
+Kullanmak için giriş yapmalısın.
+
+👇 Şifreyi gir:
+<code>/login şifre</code>
+"""
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = [
-        [InlineKeyboardButton("👤 Username", callback_data="help_username"),
-         InlineKeyboardButton("📧 Email", callback_data="help_email")],
-        [InlineKeyboardButton("📱 Phone", callback_data="help_phone"),
-         InlineKeyboardButton("🌐 IP", callback_data="help_ip")],
-        [InlineKeyboardButton("🔎 WHOIS", callback_data="help_whois"),
-         InlineKeyboardButton("📡 DNS", callback_data="help_dns")],
-        [InlineKeyboardButton("🛡️ Breach", callback_data="help_breach"),
-         InlineKeyboardButton("🔗 Headers", callback_data="help_headers")],
-    ]
-    await update.message.reply_text(
-        WELCOME_TEXT, parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(kb)
-    )
+    user_id = update.effective_user.id
+
+    if is_authenticated(user_id):
+        # Authenticated — show full menu
+        kb = [
+            [InlineKeyboardButton("👤 Username", callback_data="help_username"),
+             InlineKeyboardButton("📧 Email", callback_data="help_email")],
+            [InlineKeyboardButton("📱 Phone", callback_data="help_phone"),
+             InlineKeyboardButton("🌐 IP", callback_data="help_ip")],
+            [InlineKeyboardButton("🔎 WHOIS", callback_data="help_whois"),
+             InlineKeyboardButton("📡 DNS", callback_data="help_dns")],
+            [InlineKeyboardButton("🛡️ Breach", callback_data="help_breach"),
+             InlineKeyboardButton("🔗 Headers", callback_data="help_headers")],
+        ]
+        await update.message.reply_text(
+            WELCOME_TEXT, parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb)
+        )
+    else:
+        # Not authenticated — show login screen
+        await update.message.reply_text(LOGIN_TEXT, parse_mode=ParseMode.HTML)
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cmd_start(update, context)
